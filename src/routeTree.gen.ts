@@ -9,16 +9,16 @@
 // Additionally, you should also exclude this file from your linter and/or formatter to prevent it from being checked or modified.
 
 import { Route as rootRouteImport } from './routes/__root'
-import { Route as ProfileRouteImport } from './routes/profile'
-import { Route as LoginRouteImport } from './routes/login'
 import { Route as IndexRouteImport } from './routes/index'
-import { Route as LogisticsStockMovementsRouteImport } from './routes/logistics.stock-movements'
-import { Route as LogisticsStockAvailabilityRouteImport } from './routes/logistics.stock-availability'
+import { Route as LoginRouteImport } from './routes/login'
+import { Route as ProfileRouteImport } from './routes/profile'
 import { Route as LogisticsIntercompanyTransferRouteImport } from './routes/logistics.intercompany-transfer'
+import { Route as LogisticsStockAvailabilityRouteImport } from './routes/logistics.stock-availability'
+import { Route as LogisticsStockMovementsRouteImport } from './routes/logistics.stock-movements'
 
-const ProfileRoute = ProfileRouteImport.update({
-  id: '/profile',
-  path: '/profile',
+const IndexRoute = IndexRouteImport.update({
+  id: '/',
+  path: '/',
   getParentRoute: () => rootRouteImport,
 } as any)
 const LoginRoute = LoginRouteImport.update({
@@ -26,28 +26,28 @@ const LoginRoute = LoginRouteImport.update({
   path: '/login',
   getParentRoute: () => rootRouteImport,
 } as any)
-const IndexRoute = IndexRouteImport.update({
-  id: '/',
-  path: '/',
+const ProfileRoute = ProfileRouteImport.update({
+  id: '/profile',
+  path: '/profile',
   getParentRoute: () => rootRouteImport,
 } as any)
-const LogisticsStockMovementsRoute = LogisticsStockMovementsRouteImport.update({
-  id: '/logistics/stock-movements',
-  path: '/logistics/stock-movements',
-  getParentRoute: () => rootRouteImport,
-} as any)
-const LogisticsStockAvailabilityRoute =
-  LogisticsStockAvailabilityRouteImport.update({
-    id: '/logistics/stock-availability',
-    path: '/logistics/stock-availability',
-    getParentRoute: () => rootRouteImport,
-  } as any)
 const LogisticsIntercompanyTransferRoute =
   LogisticsIntercompanyTransferRouteImport.update({
     id: '/logistics/intercompany-transfer',
     path: '/logistics/intercompany-transfer',
     getParentRoute: () => rootRouteImport,
   } as any)
+const LogisticsStockAvailabilityRoute =
+  LogisticsStockAvailabilityRouteImport.update({
+    id: '/logistics/stock-availability',
+    path: '/logistics/stock-availability',
+    getParentRoute: () => rootRouteImport,
+  } as any)
+const LogisticsStockMovementsRoute = LogisticsStockMovementsRouteImport.update({
+  id: '/logistics/stock-movements',
+  path: '/logistics/stock-movements',
+  getParentRoute: () => rootRouteImport,
+} as any)
 
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
@@ -112,11 +112,11 @@ export interface RootRouteChildren {
 
 declare module '@tanstack/react-router' {
   interface FileRoutesByPath {
-    '/profile': {
-      id: '/profile'
-      path: '/profile'
-      fullPath: '/profile'
-      preLoaderRoute: typeof ProfileRouteImport
+    '/': {
+      id: '/'
+      path: '/'
+      fullPath: '/'
+      preLoaderRoute: typeof IndexRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/login': {
@@ -126,18 +126,18 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof LoginRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/': {
-      id: '/'
-      path: '/'
-      fullPath: '/'
-      preLoaderRoute: typeof IndexRouteImport
+    '/profile': {
+      id: '/profile'
+      path: '/profile'
+      fullPath: '/profile'
+      preLoaderRoute: typeof ProfileRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/logistics/stock-movements': {
-      id: '/logistics/stock-movements'
-      path: '/logistics/stock-movements'
-      fullPath: '/logistics/stock-movements'
-      preLoaderRoute: typeof LogisticsStockMovementsRouteImport
+    '/logistics/intercompany-transfer': {
+      id: '/logistics/intercompany-transfer'
+      path: '/logistics/intercompany-transfer'
+      fullPath: '/logistics/intercompany-transfer'
+      preLoaderRoute: typeof LogisticsIntercompanyTransferRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/logistics/stock-availability': {
@@ -147,11 +147,11 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof LogisticsStockAvailabilityRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/logistics/intercompany-transfer': {
-      id: '/logistics/intercompany-transfer'
-      path: '/logistics/intercompany-transfer'
-      fullPath: '/logistics/intercompany-transfer'
-      preLoaderRoute: typeof LogisticsIntercompanyTransferRouteImport
+    '/logistics/stock-movements': {
+      id: '/logistics/stock-movements'
+      path: '/logistics/stock-movements'
+      fullPath: '/logistics/stock-movements'
+      preLoaderRoute: typeof LogisticsStockMovementsRouteImport
       parentRoute: typeof rootRouteImport
     }
   }

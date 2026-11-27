@@ -301,7 +301,7 @@ function IntercompanyTransferPage() {
                   <SelectContent>
                     {STOCK_LOCATIONS.map((l) => (
                       <SelectItem key={l} value={l}>
-                        {l}
+                        {STOCK_LOCATION_LABELS[l]}
                       </SelectItem>
                     ))}
                   </SelectContent>
@@ -330,7 +330,7 @@ function IntercompanyTransferPage() {
                   <SelectContent>
                     {locationsForDest.map((l) => (
                       <SelectItem key={l} value={l}>
-                        {l}
+                        {STOCK_LOCATION_LABELS[l]}
                       </SelectItem>
                     ))}
                   </SelectContent>

@@ -8,9 +8,8 @@ import {
 } from "@/lib/permissions";
 
 /** Local dev default, or Lovable demo when VITE_MOCK_AUTH=true in Secrets. */
-export const isMockAuthEnabled =
-  import.meta.env.VITE_MOCK_AUTH === "true" ||
-  (import.meta.env.DEV && import.meta.env.VITE_MOCK_AUTH !== "false");
+// TODO: REMOVE MOCK AUTH FOR PRODUCTION — demo sign-in is on unless VITE_MOCK_AUTH=false.
+export const isMockAuthEnabled = import.meta.env.VITE_MOCK_AUTH !== "false";
 
 const MOCK_EMAIL = "demo@leanchem.com";
 const MOCK_ROLE: EmployeeRole = "admin";
