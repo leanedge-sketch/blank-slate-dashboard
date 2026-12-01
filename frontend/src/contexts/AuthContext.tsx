@@ -193,7 +193,9 @@ interface AuthContextType {
   employeeLoading: boolean;
   signIn: (email: string, password: string) => Promise<{ error: Error | null }>;
   signInWithMagicLink: (email: string) => Promise<{ error: Error | null }>;
-  resetPassword: (email: string) => Promise<{ error: Error | null }>;
+  resetPassword: (
+    email: string,
+  ) => Promise<{ error: Error | null; message?: string }>;
   updatePassword: (newPassword: string) => Promise<{ error: Error | null }>;
   checkPasswordSet: () => boolean;
   signOut: () => Promise<void>;
@@ -560,12 +562,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
 
     try {
-      await requestPasswordResetLink({
+      const result = await requestPasswordResetLink({
         email: trimmedEmail,
         reason: "forgot_password",
         redirect_base: authRedirectBaseUrl(),
       });
-      return { error: null };
+      return { error: null, message: result.message };
     } catch (err: unknown) {
       if (isAuthNetworkFailure(err)) {
         return { error: new AuthNetworkError() };

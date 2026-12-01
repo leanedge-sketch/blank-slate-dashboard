@@ -2219,7 +2219,60 @@ export interface PasswordResetRequestResponse {
   admin_email: string;
   target_email: string;
   email_sent: boolean;
+  telegram_sent?: boolean;
+  stored?: boolean;
   expires_in_hours?: number;
+}
+
+export interface PendingPasswordReset {
+  id: string;
+  email: string;
+  name?: string | null;
+  reason?: string | null;
+  requested_at?: string | null;
+  expires_at?: string | null;
+}
+
+let pendingResetCache: { at: number; rows: PendingPasswordReset[] } | null = null;
+
+export function clearPendingPasswordResetCache() {
+  pendingResetCache = null;
+}
+
+/** Password reset requests waiting for an administrator on the Employees page. */
+export async function fetchPendingPasswordResets(options?: {
+  fresh?: boolean;
+}): Promise<PendingPasswordReset[]> {
+  if (
+    !options?.fresh &&
+    pendingResetCache &&
+    Date.now() - pendingResetCache.at < 15000
+  ) {
+    return pendingResetCache.rows;
+  }
+  const response = await api.get<{ requests: PendingPasswordReset[] }>(
+    "/auth/password-reset/pending",
+  );
+  const rows = response.data.requests || [];
+  pendingResetCache = { at: Date.now(), rows };
+  return rows;
+}
+
+export async function completePasswordReset(body: {
+  email: string;
+  new_password: string;
+}): Promise<{ message: string; email: string }> {
+  clearPendingPasswordResetCache();
+  const response = await api.post<{ message: string; email: string }>(
+    "/auth/password-reset/complete",
+    body,
+  );
+  return response.data;
+}
+
+export async function dismissPasswordReset(email: string): Promise<void> {
+  clearPendingPasswordResetCache();
+  await api.post("/auth/password-reset/dismiss", { email });
 }
 
 export interface PasswordResetVerifyResponse {
@@ -2250,6 +2303,42 @@ export async function verifyPasswordResetToken(
   const response = await api.get<PasswordResetVerifyResponse>(
     "/auth/password-reset/verify",
     { params: { token } },
+  );
+  return response.data;
+}
+
+export interface EmployeeRecord {
+  email: string;
+  name?: string | null;
+  role?: string | null;
+}
+
+export async function fetchEmployees(): Promise<EmployeeRecord[]> {
+  const response = await api.get<{ employees: EmployeeRecord[] }>("/auth/employees");
+  return response.data.employees;
+}
+
+export async function saveEmployee(body: {
+  email: string;
+  name?: string;
+  role: string;
+  password?: string;
+}): Promise<{ employee: EmployeeRecord; password_assigned: boolean }> {
+  const response = await api.post<{
+    employee: EmployeeRecord;
+    password_assigned: boolean;
+  }>("/auth/employees", body);
+  return response.data;
+}
+
+export async function setEmployeePassword(body: {
+  email: string;
+  new_password: string;
+}): Promise<{ message: string; email: string }> {
+  clearPendingPasswordResetCache();
+  const response = await api.post<{ message: string; email: string }>(
+    "/auth/employees/password",
+    body,
   );
   return response.data;
 }

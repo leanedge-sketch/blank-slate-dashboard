@@ -14,17 +14,20 @@ from app.database.connection import (
     get_supabase_admin_client,
     get_supabase_service_client,
 )
-from app.dependencies import get_current_user
+from app.dependencies import get_current_user, require_employee_admin
 from app.config import settings
 from app.services.email_service import EmailNotConfiguredError
 from app.services.password_change_service import (
     _admin_reset_email,
     _find_auth_user_by_email,
+    admin_set_user_password,
     assign_password_with_token,
     change_password_with_current,
     confirm_password_change,
     request_password_change_verification,
     request_password_change_with_current,
+    dismiss_pending_password_reset,
+    list_pending_password_resets,
     request_password_reset_link,
     verify_password_reset_token,
 )
@@ -210,6 +213,22 @@ class PasswordResetRequestBody(BaseModel):
 class PasswordResetAssignBody(BaseModel):
     token: str = Field(..., min_length=10, max_length=2048)
     new_password: str = Field(..., min_length=8, max_length=128)
+
+
+class EmployeeWriteBody(BaseModel):
+    email: str = Field(..., min_length=3, max_length=320)
+    name: str | None = Field(default=None, max_length=200)
+    role: str = Field(..., min_length=2, max_length=64)
+    password: str | None = Field(default=None, max_length=128)
+
+
+class EmployeePasswordBody(BaseModel):
+    email: str = Field(..., min_length=3, max_length=320)
+    new_password: str = Field(..., min_length=8, max_length=128)
+
+
+class PasswordResetDismissBody(BaseModel):
+    email: str = Field(..., min_length=3, max_length=320)
 
 
 def _employee_display_name(supabase: Client, email: str | None) -> str | None:
@@ -563,6 +582,168 @@ async def assign_password_from_reset_token(
             token=body.token,
             new_password=body.new_password,
             display_name=display_name,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@router.get("/auth/password-reset/pending")
+async def list_admin_password_resets(
+    _admin: dict = Depends(require_employee_admin),
+    supabase: Client = Depends(get_supabase_service_client),
+):
+    """List password reset requests an administrator can complete from Employees."""
+    try:
+        return {"requests": list_pending_password_resets(supabase)}
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@router.post("/auth/password-reset/complete")
+async def complete_admin_password_reset(
+    body: EmployeePasswordBody,
+    _admin: dict = Depends(require_employee_admin),
+    supabase: Client = Depends(get_supabase_service_client),
+):
+    """Assign a password for someone who asked for a reset. Admin only."""
+    email = _normalize_email(body.email)
+    match = next(
+        (
+            item
+            for item in list_pending_password_resets(supabase)
+            if item.get("email") == email
+        ),
+        None,
+    )
+    if match is None:
+        raise HTTPException(
+            status_code=404,
+            detail="No pending password reset for that email.",
+        )
+    try:
+        return admin_set_user_password(
+            supabase=supabase,
+            email=email,
+            new_password=body.new_password,
+            display_name=match.get("name"),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@router.post("/auth/password-reset/dismiss")
+async def dismiss_admin_password_reset(
+    body: PasswordResetDismissBody,
+    _admin: dict = Depends(require_employee_admin),
+    supabase: Client = Depends(get_supabase_service_client),
+):
+    """Remove a reset request without changing the password. Admin only."""
+    email = _normalize_email(body.email)
+    try:
+        removed = dismiss_pending_password_reset(supabase, email=email)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    if not removed:
+        raise HTTPException(
+            status_code=404,
+            detail="No pending password reset for that email.",
+        )
+    return {"message": f"Dismissed the password reset for {email}.", "email": email}
+
+
+@router.get("/auth/employees")
+async def list_employees(
+    _admin: dict = Depends(require_employee_admin),
+    supabase: Client = Depends(get_supabase_service_client),
+):
+    """List LeanChem employees. Admin only."""
+    try:
+        rows = (
+            supabase.table("employees")
+            .select("email, name, role")
+            .limit(500)
+            .execute()
+        )
+        employees = []
+        for row in rows.data or []:
+            employees.append(
+                {
+                    "email": _normalize_email(row.get("email")),
+                    "name": row.get("name"),
+                    "role": _normalize_role(row.get("role")) or row.get("role"),
+                }
+            )
+        employees.sort(key=lambda item: (item.get("name") or item["email"] or "").lower())
+        return {"employees": employees}
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@router.post("/auth/employees")
+async def save_employee(
+    body: EmployeeWriteBody,
+    _admin: dict = Depends(require_employee_admin),
+    supabase: Client = Depends(get_supabase_service_client),
+):
+    """Add or update an employee, and optionally assign their sign-in password."""
+    email = _normalize_email(body.email)
+    role = _normalize_role(body.role)
+    if not email or "@" not in email:
+        raise HTTPException(status_code=400, detail="A valid email address is required.")
+    if not role:
+        raise HTTPException(
+            status_code=400,
+            detail="Role must be admin, product manager, sales and stock, sales, or logistic.",
+        )
+    name = (body.name or "").strip() or None
+    row = _upsert_employee_row(supabase, email, role, name)
+    password_assigned = False
+    if body.password:
+        try:
+            admin_set_user_password(
+                supabase=supabase,
+                email=email,
+                new_password=body.password,
+                display_name=name,
+            )
+            password_assigned = True
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+    return {
+        "employee": {
+            "email": email,
+            "name": (row or {}).get("name") or name,
+            "role": role,
+        },
+        "password_assigned": password_assigned,
+    }
+
+
+@router.post("/auth/employees/password")
+async def set_employee_password(
+    body: EmployeePasswordBody,
+    _admin: dict = Depends(require_employee_admin),
+    supabase: Client = Depends(get_supabase_service_client),
+):
+    """Assign a new password for an existing employee. Admin only."""
+    email = _normalize_email(body.email)
+    employee = _find_employee_row(supabase, email)
+    if not employee:
+        raise HTTPException(status_code=404, detail="That email is not an employee.")
+    try:
+        return admin_set_user_password(
+            supabase=supabase,
+            email=email,
+            new_password=body.new_password,
+            display_name=employee.get("name"),
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

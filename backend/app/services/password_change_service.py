@@ -8,6 +8,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import html as html_lib
 import json
 import secrets
 from datetime import datetime, timedelta, timezone
@@ -26,6 +27,8 @@ META_EXPIRES = "password_change_expires"
 META_NEW_PASSWORD_HASH = "password_change_new_password_hash"
 META_LAST_RESET_NONCE = "last_reset_nonce"
 META_PENDING_ADMIN_RESET_TOKEN = "pending_admin_reset_token"
+META_PENDING_RESETS = "pending_password_resets"
+MAX_PENDING_RESETS = 25
 
 
 def _admin_reset_email() -> str:
@@ -174,32 +177,306 @@ def _find_auth_user_by_email(supabase: Client, email: str) -> object | None:
     return None
 
 
-def _store_pending_reset_on_admin(supabase: Client, token: str) -> None:
-    """Save the latest reset token on the admin user's metadata as a fallback."""
+def _esc(value: object) -> str:
+    return html_lib.escape(str(value or ""), quote=True)
+
+
+def _parse_expiry(value: object) -> datetime | None:
     try:
-        admin_user = _find_auth_user_by_email(supabase, _admin_reset_email())
-        if not admin_user:
-            return
+        parsed = datetime.fromisoformat(str(value or "").replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+def _token_email(token: str) -> str | None:
+    try:
+        payload_b64 = str(token or "").rsplit(".", 1)[0]
+        padding = "=" * (-len(payload_b64) % 4)
+        payload = json.loads(base64.urlsafe_b64decode(payload_b64 + padding))
+    except Exception:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    email = str(payload.get("email") or "").lower().strip()
+    return email or None
+
+
+def active_pending_resets(raw: object, *, now: datetime | None = None) -> list[dict]:
+    """Return unexpired reset requests, oldest first."""
+    if not isinstance(raw, list):
+        return []
+    moment = now or datetime.now(timezone.utc)
+    active: list[dict] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        email = str(item.get("email") or "").lower().strip()
+        expires_at = _parse_expiry(item.get("expires_at"))
+        if not email or expires_at is None or moment > expires_at:
+            continue
+        active.append({**item, "email": email})
+    return active[-MAX_PENDING_RESETS:]
+
+
+def upsert_pending_reset(items: list[dict], record: dict) -> list[dict]:
+    """Keep one open request per email. A newer request replaces the older one."""
+    email = str(record.get("email") or "").lower().strip()
+    kept = [
+        item
+        for item in items
+        if str(item.get("email") or "").lower().strip() != email
+    ]
+    kept.append({**record, "email": email})
+    return kept[-MAX_PENDING_RESETS:]
+
+
+def remove_pending_reset(
+    items: list[dict],
+    *,
+    email: str | None = None,
+    request_id: str | None = None,
+) -> list[dict]:
+    target = str(email or "").lower().strip()
+    kept: list[dict] = []
+    for item in items:
+        if request_id and str(item.get("id") or "") == request_id:
+            continue
+        if target and str(item.get("email") or "").lower().strip() == target:
+            continue
+        kept.append(item)
+    return kept
+
+
+def _public_pending_reset(item: dict) -> dict:
+    return {
+        "id": item.get("id"),
+        "email": item.get("email"),
+        "name": item.get("name") or None,
+        "reason": item.get("reason") or "forgot_password",
+        "requested_at": item.get("requested_at"),
+        "expires_at": item.get("expires_at"),
+    }
+
+
+def _ensure_admin_auth_user(supabase: Client) -> object | None:
+    """Find the reset-inbox account, creating a confirmed user if it does not exist yet."""
+    admin_email = _admin_reset_email()
+    existing = _find_auth_user_by_email(supabase, admin_email)
+    if existing is not None:
+        return existing
+    try:
+        created = supabase.auth.admin.create_user(
+            {
+                "email": admin_email,
+                "password": secrets.token_urlsafe(24),
+                "email_confirm": True,
+                "user_metadata": {"full_name": "Password reset inbox"},
+            }
+        )
+    except Exception:
+        return _find_auth_user_by_email(supabase, admin_email)
+    user = getattr(created, "user", None)
+    if user is not None:
+        return user
+    if isinstance(created, dict) and created.get("id"):
+        return created
+    return _find_auth_user_by_email(supabase, admin_email)
+
+
+def _save_admin_reset_metadata(supabase: Client, mutator) -> bool:
+    try:
+        admin_user = _ensure_admin_auth_user(supabase)
+        if admin_user is None:
+            return False
         admin_uid = _user_id(admin_user)
         meta = _user_metadata(admin_user)
-        meta[META_PENDING_ADMIN_RESET_TOKEN] = token
+        try:
+            response = supabase.auth.admin.get_user_by_id(admin_uid)
+            fresh_user = getattr(response, "user", None)
+            if fresh_user is not None:
+                meta = _user_metadata(fresh_user)
+        except Exception:
+            pass
+        mutator(meta)
         supabase.auth.admin.update_user_by_id(admin_uid, {"user_metadata": meta})
+        return True
     except Exception:
-        pass
+        return False
 
 
-def _clear_pending_reset_on_admin(supabase: Client, token: str) -> None:
-    try:
-        admin_user = _find_auth_user_by_email(supabase, _admin_reset_email())
-        if not admin_user:
-            return
-        admin_uid = _user_id(admin_user)
-        meta = _user_metadata(admin_user)
-        if meta.get(META_PENDING_ADMIN_RESET_TOKEN) == token:
+def record_pending_password_reset(
+    supabase: Client,
+    *,
+    email: str,
+    display_name: str | None = None,
+    reason: str = "forgot_password",
+    token: str | None = None,
+) -> bool:
+    """Remember a reset request where an admin can assign the password in the app."""
+    target_email = str(email or "").lower().strip()
+    if not target_email:
+        return False
+    now = datetime.now(timezone.utc)
+    record = {
+        "id": secrets.token_hex(6),
+        "email": target_email,
+        "name": (display_name or "").strip(),
+        "reason": reason or "forgot_password",
+        "requested_at": now.isoformat(),
+        "expires_at": (now + timedelta(hours=RESET_TOKEN_TTL_HOURS)).isoformat(),
+    }
+
+    def mutate(meta: dict) -> None:
+        meta[META_PENDING_RESETS] = upsert_pending_reset(
+            active_pending_resets(meta.get(META_PENDING_RESETS)),
+            record,
+        )
+        if token:
+            meta[META_PENDING_ADMIN_RESET_TOKEN] = token
+
+    return _save_admin_reset_metadata(supabase, mutate)
+
+
+def list_pending_password_resets(supabase: Client) -> list[dict]:
+    admin_user = _find_auth_user_by_email(supabase, _admin_reset_email())
+    if admin_user is None:
+        return []
+    items = active_pending_resets(_user_metadata(admin_user).get(META_PENDING_RESETS))
+    return [_public_pending_reset(item) for item in items]
+
+
+def dismiss_pending_password_reset(supabase: Client, *, email: str) -> bool:
+    target_email = str(email or "").lower().strip()
+    if not target_email:
+        raise ValueError("Email address is required.")
+
+    cleared = False
+
+    def mutate(meta: dict) -> None:
+        nonlocal cleared
+        current = active_pending_resets(meta.get(META_PENDING_RESETS))
+        remaining = remove_pending_reset(current, email=target_email)
+        cleared = len(remaining) != len(current)
+        meta[META_PENDING_RESETS] = remaining
+        stored_token = meta.get(META_PENDING_ADMIN_RESET_TOKEN)
+        if isinstance(stored_token, str) and _token_email(stored_token) == target_email:
             meta.pop(META_PENDING_ADMIN_RESET_TOKEN, None)
-            supabase.auth.admin.update_user_by_id(admin_uid, {"user_metadata": meta})
+
+    if not _save_admin_reset_metadata(supabase, mutate):
+        raise RuntimeError("Could not update the password reset list.")
+    return cleared
+
+
+def _clear_pending_reset_on_admin(
+    supabase: Client,
+    token: str | None = None,
+    *,
+    email: str | None = None,
+) -> None:
+    target_email = str(email or "").lower().strip()
+
+    def mutate(meta: dict) -> None:
+        if target_email:
+            meta[META_PENDING_RESETS] = remove_pending_reset(
+                active_pending_resets(meta.get(META_PENDING_RESETS)),
+                email=target_email,
+            )
+        stored_token = meta.get(META_PENDING_ADMIN_RESET_TOKEN)
+        if isinstance(stored_token, str) and (
+            (token and stored_token == token)
+            or (target_email and _token_email(stored_token) == target_email)
+        ):
+            meta.pop(META_PENDING_ADMIN_RESET_TOKEN, None)
+
+    _save_admin_reset_metadata(supabase, mutate)
+
+
+def _same_inbox(left: str, right: str) -> bool:
+    return str(left or "").lower().strip() == str(right or "").lower().strip()
+
+
+def _send_requester_reset_notice(
+    *,
+    email: str,
+    display_name: str | None = None,
+    base_url: str = DEFAULT_FRONTEND_BASE_URL,
+) -> bool:
+    """Tell the person who asked for a reset that an administrator will assign the password."""
+    target_email = str(email or "").lower().strip()
+    admin_email = _admin_reset_email()
+    if not target_email or _same_inbox(target_email, admin_email):
+        return False
+    name = (display_name or "").strip() or "there"
+    login_url = f"{base_url.rstrip('/')}/login"
+    subject = "LeanChem Connect — we received your password reset request"
+    html = f"""
+    <div style="font-family:Inter,Arial,sans-serif;max-width:560px;margin:0 auto;padding:24px;color:#0f172a;">
+      <p>Hello {_esc(name)},</p>
+      <p>We received a password reset request for your LeanChem Connect account <strong>{_esc(target_email)}</strong>.</p>
+      <p>An administrator will assign a new password. You will get another email when it is ready. The new password is not included in email.</p>
+      <p>After you receive it, sign in here: <a href="{login_url}">{login_url}</a></p>
+      <p>If you did not ask for this, contact your administrator.</p>
+      <p>— LeanChem Connect</p>
+    </div>
+    """
+    text = (
+        f"Hello {name},\n\n"
+        f"We received a password reset request for {target_email}.\n"
+        "An administrator will assign a new password and email you when it is ready. "
+        "The new password is not included in email.\n\n"
+        f"Sign in here after you receive it: {login_url}\n\n"
+        "If you did not ask for this, contact your administrator."
+    )
+    try:
+        send_email(to=target_email, subject=subject, html=html, text=text)
+        return True
     except Exception:
-        pass
+        return False
+
+
+def _reset_delivery_message(
+    *,
+    target_email: str,
+    admin_email: str,
+    stored: bool,
+    email_sent: bool,
+    telegram_sent: bool,
+    requester_email_sent: bool = False,
+) -> str:
+    requester_note = (
+        f" A confirmation was emailed to {target_email}."
+        if requester_email_sent
+        else ""
+    )
+    if stored and email_sent:
+        return (
+            f"The password reset for {target_email} is waiting on the Employees page. "
+            f"A link was also emailed to {admin_email}.{requester_note}"
+        )
+    if stored and telegram_sent:
+        return (
+            f"The password reset for {target_email} is waiting on the Employees page. "
+            f"Email to {admin_email} could not be sent, so a Telegram alert was sent instead.{requester_note}"
+        )
+    if stored:
+        return (
+            f"The password reset for {target_email} is waiting on the Employees page. "
+            f"Email to {admin_email} could not be sent. Sign in as the administrator and assign the password there.{requester_note}"
+        )
+    if email_sent:
+        return (
+            f"A password reset link for {target_email} has been sent to {admin_email} "
+            f"so a new password can be assigned.{requester_note}"
+        )
+    if telegram_sent:
+        return (
+            f"A Telegram alert with the reset link for {target_email} was sent. "
+            f"Email to {admin_email} could not be delivered.{requester_note}"
+        )
+    return f"Could not deliver the password reset for {target_email}."
 
 
 def request_password_reset_link(
@@ -218,6 +495,7 @@ def request_password_reset_link(
     target_email = str(email or "").lower().strip()
     if not target_email:
         raise ValueError("Email address is required.")
+    _ = anon_supabase
 
     admin_email = _admin_reset_email()
     base_url = (redirect_base or "").strip().rstrip("/") or DEFAULT_FRONTEND_BASE_URL
@@ -227,8 +505,14 @@ def request_password_reset_link(
         reason=reason,
     )
     reset_link = f"{base_url}/auth/set-password?token={token}"
-
-    _store_pending_reset_on_admin(supabase, token)
+    employees_link = f"{base_url}/admin/employees"
+    stored = record_pending_password_reset(
+        supabase,
+        email=target_email,
+        display_name=display_name,
+        reason=reason,
+        token=token,
+    )
 
     reason_label = (
         "Forgot password (login screen)"
@@ -245,12 +529,13 @@ def request_password_reset_link(
         A user has requested to reset or change their LeanChem Connect password.
       </p>
       <div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:14px;margin:16px 0;">
-        <p style="margin:0 0 6px;"><strong>Employee:</strong> {account_label}</p>
-        <p style="margin:0 0 6px;"><strong>Email:</strong> {target_email}</p>
-        <p style="margin:0;"><strong>Request Type:</strong> {reason_label}</p>
+        <p style="margin:0 0 6px;"><strong>Employee:</strong> {_esc(account_label)}</p>
+        <p style="margin:0 0 6px;"><strong>Email:</strong> {_esc(target_email)}</p>
+        <p style="margin:0;"><strong>Request Type:</strong> {_esc(reason_label)}</p>
       </div>
       <p style="margin:16px 0;">
-        Click the button below to open the password assignment page and set a new password for <strong>{target_email}</strong>:
+        Sign in and open <a href="{employees_link}">Employees</a> to assign a password for <strong>{_esc(target_email)}</strong>.
+        The backup link below opens the same assignment page directly:
       </p>
       <p style="margin:24px 0;">
         <a href="{reset_link}" style="display:inline-block;background:#0284c7;color:#ffffff;font-weight:600;text-decoration:none;padding:12px 22px;border-radius:8px;">
@@ -269,13 +554,19 @@ def request_password_reset_link(
     text = (
         f"Password Reset / Assignment Request for {account_label}\n"
         f"Request Type: {reason_label}\n\n"
-        f"Open this link to assign a new password for {target_email}:\n"
+        f"Assign the password from Employees:\n{employees_link}\n\n"
+        f"Or open this backup link for {target_email}:\n"
         f"{reset_link}\n\n"
-        f"This link expires in {RESET_TOKEN_TTL_HOURS} hours."
+        f"This request expires in {RESET_TOKEN_TTL_HOURS} hours."
     )
 
     email_sent = False
     telegram_sent = False
+    requester_email_sent = _send_requester_reset_notice(
+        email=target_email,
+        display_name=display_name,
+        base_url=base_url,
+    )
     last_error: Exception | None = None
     try:
         send_email(
@@ -289,18 +580,8 @@ def request_password_reset_link(
     except Exception as exc:
         last_error = exc
 
-    if not email_sent and anon_supabase is not None:
-        # Fallback: trigger Supabase Auth recovery email to admin_email with redirect carrying the token
-        try:
-            callback_redirect = f"{base_url}/auth/callback?type=reset&token={token}"
-            anon_supabase.auth.reset_password_for_email(
-                admin_email,
-                {"redirect_to": callback_redirect},
-            )
-            email_sent = True
-        except Exception as supa_exc:
-            if last_error is None:
-                last_error = supa_exc
+    # A Supabase recovery email would reset the administrator's own password and drop
+    # this assignment link, so it is not used as a fallback.
 
     # Also deliver the reset link via Telegram (if configured) so the admin never misses it
     try:
@@ -312,29 +593,99 @@ def request_password_reset_link(
                 f"👤 Employee: {account_label}\n"
                 f"📧 Email: {target_email}\n"
                 f"📌 Type: {reason_label}\n\n"
-                f"🔗 Assign a new password here:\n{reset_link}"
+                f"🔗 Assign it on Employees:\n{employees_link}\n\n"
+                f"Backup link:\n{reset_link}"
             )
             telegram_sent = bool(send_telegram_message(tg_message))
     except Exception:
         pass
 
-    if not email_sent and not telegram_sent and last_error is not None:
+    if not stored and not email_sent and not telegram_sent:
         if isinstance(last_error, EmailNotConfiguredError):
             raise last_error
+        detail = f": {last_error}" if last_error is not None else "."
         raise RuntimeError(
-            f"Failed to send password reset link to {admin_email}: {last_error}"
+            f"Failed to save or send the password reset for {target_email}{detail}"
         ) from last_error
 
     return {
-        "message": (
-            f"A password reset link for {target_email} has been sent to {admin_email} "
-            "so a new password can be assigned."
+        "message": _reset_delivery_message(
+            target_email=target_email,
+            admin_email=admin_email,
+            stored=stored,
+            email_sent=email_sent,
+            telegram_sent=telegram_sent,
+            requester_email_sent=requester_email_sent,
         ),
         "admin_email": admin_email,
         "target_email": target_email,
         "email_sent": email_sent,
         "telegram_sent": telegram_sent,
+        "requester_email_sent": requester_email_sent,
+        "stored": stored,
         "expires_in_hours": RESET_TOKEN_TTL_HOURS,
+    }
+
+
+def admin_set_user_password(
+    *,
+    supabase: Client,
+    email: str,
+    new_password: str,
+    display_name: str | None = None,
+) -> dict:
+    """Create or update a Supabase Auth user and set their password. Admin use only."""
+    if len(new_password) < 8:
+        raise ValueError("Password must be at least 8 characters long")
+
+    target_email = str(email or "").lower().strip()
+    if not target_email or "@" not in target_email:
+        raise ValueError("A valid email address is required.")
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    auth_user = _find_auth_user_by_email(supabase, target_email)
+    if auth_user is not None:
+        user_id = _user_id(auth_user)
+        meta = _fresh_user_metadata(supabase, user_id)
+        cleaned_meta = {
+            k: v
+            for k, v in meta.items()
+            if k not in (META_CODE_HASH, META_EXPIRES, META_NEW_PASSWORD_HASH)
+        }
+        cleaned_meta["password_set"] = True
+        cleaned_meta["password_set_at"] = now_iso
+        if display_name and not cleaned_meta.get("full_name"):
+            cleaned_meta["full_name"] = display_name
+        supabase.auth.admin.update_user_by_id(
+            user_id,
+            {
+                "password": new_password,
+                "email_confirm": True,
+                "user_metadata": cleaned_meta,
+            },
+        )
+    else:
+        user_meta: dict = {
+            "password_set": True,
+            "password_set_at": now_iso,
+        }
+        if display_name:
+            user_meta["full_name"] = display_name
+        supabase.auth.admin.create_user(
+            {
+                "email": target_email,
+                "password": new_password,
+                "email_confirm": True,
+                "user_metadata": user_meta,
+            }
+        )
+
+    _clear_pending_reset_on_admin(supabase, email=target_email)
+    _send_password_changed_notification(email=target_email, display_name=display_name)
+
+    return {
+        "message": f"Password assigned for {target_email}.",
+        "email": target_email,
     }
 
 
@@ -403,7 +754,7 @@ def assign_password_with_token(
             }
         )
 
-    _clear_pending_reset_on_admin(supabase, token)
+    _clear_pending_reset_on_admin(supabase, token, email=target_email)
     _send_password_changed_notification(email=target_email, display_name=resolved_name)
 
     return {
@@ -417,23 +768,52 @@ def _send_password_changed_notification(
     email: str,
     display_name: str | None = None,
 ) -> bool:
-    """Send confirmation email after a successful password change. Returns True if sent."""
+    """Tell the administrator and the account owner that the password was updated."""
     admin_email = _admin_reset_email()
-    name = display_name or email
-    subject = f"LeanChem Connect — password updated for {email}"
+    target_email = str(email or "").lower().strip()
+    name = display_name or target_email
+    sent = False
+    subject = f"LeanChem Connect — password updated for {target_email}"
     html = f"""
     <p>Hello,</p>
-    <p>This confirms that the password for LeanChem Connect account <strong>{name}</strong> (<strong>{email}</strong>) was updated successfully.</p>
+    <p>This confirms that the password for LeanChem Connect account <strong>{_esc(name)}</strong> (<strong>{_esc(target_email)}</strong>) was updated successfully.</p>
     <p>— LeanChem Connect</p>
     """
-    text = f"The LeanChem Connect password for {email} was updated successfully."
+    text = f"The LeanChem Connect password for {target_email} was updated successfully."
     try:
         send_email(to=admin_email, subject=subject, html=html, text=text)
-        return True
-    except EmailNotConfiguredError:
-        return False
+        sent = True
     except Exception:
-        return False
+        sent = False
+
+    if target_email and not _same_inbox(target_email, admin_email):
+        login_url = f"{DEFAULT_FRONTEND_BASE_URL}/login"
+        user_subject = "LeanChem Connect — your password was updated"
+        user_html = f"""
+        <p>Hello {_esc(name)},</p>
+        <p>Your LeanChem Connect password for <strong>{_esc(target_email)}</strong> was updated.</p>
+        <p>Sign in with the password your administrator gave you: <a href="{login_url}">{login_url}</a></p>
+        <p>The password itself is not sent by email. If you did not ask for this change, contact your administrator.</p>
+        <p>— LeanChem Connect</p>
+        """
+        user_text = (
+            f"Hello {name},\n\n"
+            f"Your LeanChem Connect password for {target_email} was updated.\n"
+            f"Sign in with the password your administrator gave you: {login_url}\n\n"
+            "The password itself is not sent by email. "
+            "If you did not ask for this change, contact your administrator."
+        )
+        try:
+            send_email(
+                to=target_email,
+                subject=user_subject,
+                html=user_html,
+                text=user_text,
+            )
+            sent = True
+        except Exception:
+            pass
+    return sent
 
 
 def _apply_new_password(
@@ -554,7 +934,14 @@ def request_password_change_with_current(
         reason="change_password",
     )
     reset_link = f"{DEFAULT_FRONTEND_BASE_URL}/auth/set-password?token={token}"
-    _store_pending_reset_on_admin(supabase, token)
+    record_pending_password_reset(
+        supabase,
+        email=email,
+        display_name=display_name,
+        reason="change_password",
+        token=token,
+    )
+    _send_requester_reset_notice(email=email, display_name=display_name)
 
     name = display_name or email
     subject = f"LeanChem Connect — password change / reset link for {email}"
@@ -612,7 +999,14 @@ def request_password_change_verification(
         reason="change_password",
     )
     reset_link = f"{DEFAULT_FRONTEND_BASE_URL}/auth/set-password?token={token}"
-    _store_pending_reset_on_admin(supabase, token)
+    record_pending_password_reset(
+        supabase,
+        email=email,
+        display_name=display_name,
+        reason="change_password",
+        token=token,
+    )
+    _send_requester_reset_notice(email=email, display_name=display_name)
 
     name = display_name or email
     subject = f"LeanChem Connect — password reset link for {email}"

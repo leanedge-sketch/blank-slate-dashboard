@@ -42,6 +42,7 @@ import { ProductDetailPage } from "./pages/stock/ProductDetailPage";
 import { ProductLabelStockPage } from "./pages/stock/ProductLabelStockPage";
 import { ProtectedRoute } from "./components/ProtectedRoute";
 import { CommandPaletteModal } from "./components/common/CommandPaletteModal";
+import { EmployeesPage } from "./pages/admin/EmployeesPage";
 
 export default function App() {
   return (
@@ -53,6 +54,14 @@ export default function App() {
         <Routes>
           {/* Public routes */}
           <Route path="/login" element={<LoginPage />} />
+          <Route
+            path="/admin/employees"
+            element={
+              <ProtectedRoute>
+                <EmployeesPage />
+              </ProtectedRoute>
+            }
+          />
           <Route path="/auth/callback" element={<AuthCallbackPage />} />
           <Route path="/auth/set-password" element={<SetPasswordPage />} />
           <Route path="/auth/reset-password" element={<SetPasswordPage />} />

@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from "react";
-import { ChevronDown, KeyRound, User } from "lucide-react";
+import { ChevronDown, KeyRound, User, Users } from "lucide-react";
+import { Link } from "react-router-dom";
 import { useAuth } from "../contexts/AuthContext";
+import { fetchPendingPasswordResets } from "../services/api";
 import { ChangePasswordModal } from "./ChangePasswordModal";
 
 function displayLabel(
@@ -22,9 +24,10 @@ function initials(label: string): string {
 }
 
 export function UserProfileMenu() {
-  const { user, employeeData } = useAuth();
+  const { user, employeeData, employeeRole } = useAuth();
   const [open, setOpen] = useState(false);
   const [showChangePassword, setShowChangePassword] = useState(false);
+  const [pendingResets, setPendingResets] = useState(0);
   const menuRef = useRef<HTMLDivElement>(null);
 
   const email = employeeData?.email || user?.email || "";
@@ -38,6 +41,24 @@ export function UserProfileMenu() {
       : "") ||
     "";
   const label = displayLabel(employeeData, user?.email);
+
+  useEffect(() => {
+    if (employeeRole !== "admin") {
+      setPendingResets(0);
+      return;
+    }
+    let cancelled = false;
+    fetchPendingPasswordResets()
+      .then((rows) => {
+        if (!cancelled) setPendingResets(rows.length);
+      })
+      .catch(() => {
+        if (!cancelled) setPendingResets(0);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [employeeRole]);
 
   useEffect(() => {
     const onDocClick = (e: MouseEvent) => {
@@ -55,7 +76,17 @@ export function UserProfileMenu() {
         <button
           type="button"
           className="user-profile-trigger"
-          onClick={() => setOpen((v) => !v)}
+          onClick={() => {
+            setOpen((v) => {
+              const next = !v;
+              if (next && employeeRole === "admin") {
+                void fetchPendingPasswordResets({ fresh: true })
+                  .then((rows) => setPendingResets(rows.length))
+                  .catch(() => setPendingResets(0));
+              }
+              return next;
+            });
+          }}
           aria-expanded={open}
           aria-haspopup="menu"
           aria-label="Profile menu"
@@ -64,6 +95,11 @@ export function UserProfileMenu() {
             {initials(label)}
           </span>
           <span className="user-profile-label">Profile</span>
+          {pendingResets > 0 && (
+            <span className="user-profile-alert" title="Password resets waiting">
+              {pendingResets}
+            </span>
+          )}
           <ChevronDown
             className={`user-profile-chevron ${open ? "is-open" : ""}`}
             size={14}
@@ -101,6 +137,18 @@ export function UserProfileMenu() {
               </div>
             </div>
             <hr className="user-profile-dropdown-divider" />
+            {employeeRole === "admin" && (
+              <Link
+                to="/admin/employees"
+                className="user-profile-dropdown-item"
+                role="menuitem"
+                onClick={() => setOpen(false)}
+              >
+                <Users size={16} />
+                Employees
+                {pendingResets > 0 ? ` · ${pendingResets} reset${pendingResets === 1 ? "" : "s"}` : ""}
+              </Link>
+            )}
             <button
               type="button"
               className="user-profile-dropdown-item"

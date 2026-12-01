@@ -25,6 +25,7 @@ export function LoginPage() {
   const [networkBanner, setNetworkBanner] = useState(false);
   const [submitState, setSubmitState] = useState<SubmitState>("idle");
   const [magicLinkSent, setMagicLinkSent] = useState(false);
+  const [resetNotice, setResetNotice] = useState<string | null>(null);
   const [showForgotPassword, setShowForgotPassword] = useState(false);
   const [failCount, setFailCount] = useState(0);
   const [employeeMissing, setEmployeeMissing] = useState(false);
@@ -60,7 +61,7 @@ export function LoginPage() {
 
     try {
       if (showForgotPassword) {
-        const { error: resetError } = await resetPassword(email);
+        const { error: resetError, message } = await resetPassword(email);
         if (resetError) {
           if (isAuthNetworkFailure(resetError)) {
             setNetworkBanner(true);
@@ -71,6 +72,10 @@ export function LoginPage() {
           setSubmitState("idle");
           return;
         }
+        setResetNotice(
+          message ||
+            `The password reset for ${email} is waiting for the administrator on the Employees page.`,
+        );
         setMagicLinkSent(true);
         setSubmitState("success");
         return;
@@ -169,10 +174,10 @@ export function LoginPage() {
             <div className="flex items-center gap-3 p-4 rounded-xl bg-green-500/10 border border-green-500/30 text-green-400">
               <CheckCircle className="w-5 h-5 flex-shrink-0" />
               <div className="flex-1">
-                <p className="text-sm font-semibold">Password reset link sent!</p>
+                <p className="text-sm font-semibold">Password reset requested</p>
                 <p className="text-xs mt-1 text-green-300">
-                  A reset link for <strong>{email}</strong> has been emailed to{" "}
-                  <strong>katysolomon95@gmail.com</strong> so a new password can be assigned.
+                  {resetNotice ||
+                    "The administrator can assign the new password from the Employees page."}
                 </p>
               </div>
             </div>
@@ -294,6 +299,14 @@ export function LoginPage() {
               </div>
             </div>
 
+            {showForgotPassword && !magicLinkSent && (
+              <p className="text-xs text-slate-400">
+                You will get a confirmation email. The administrator assigns
+                the new password from the Employees page, and a backup link
+                goes to katysolomon95@gmail.com when delivery works.
+              </p>
+            )}
+
             <div className="flex items-center justify-between text-sm">
               {showForgotPassword ? (
                 <button
@@ -302,6 +315,7 @@ export function LoginPage() {
                     setShowForgotPassword(false);
                     setError(null);
                     setMagicLinkSent(false);
+                    setResetNotice(null);
                     setSubmitState("idle");
                   }}
                   className="text-blue-400 hover:text-blue-300 transition-colors"
@@ -315,6 +329,7 @@ export function LoginPage() {
                     setShowForgotPassword(true);
                     setError(null);
                     setMagicLinkSent(false);
+                    setResetNotice(null);
                     setPassword("");
                     setShowPassword(false);
                     setCapsLockOn(false);

@@ -107,10 +107,11 @@ export function ChangePasswordModal({ onClose }: ChangePasswordModalProps) {
               ) : null}
             </div>
             <p className="modal-hint">
-              Clicking below sends a password reset link for{" "}
-              <strong>{email}</strong> to{" "}
-              <strong>{ADMIN_PASSWORD_RESET_EMAIL}</strong> so the administrator
-              can assign a new password.
+              This asks the administrator to assign a new password for{" "}
+              <strong>{email}</strong>. You will get a confirmation email, the
+              request appears on the Employees page, and a backup link is
+              emailed to <strong>{ADMIN_PASSWORD_RESET_EMAIL}</strong> when
+              email delivery is working.
             </p>
             {error && <p className="modal-error">{error}</p>}
             <div className="modal-actions">

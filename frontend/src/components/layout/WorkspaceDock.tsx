@@ -1,5 +1,8 @@
+import { useEffect, useState } from "react";
 import { NavLink, useLocation } from "react-router-dom";
+import { useAuth } from "../../contexts/AuthContext";
 import { useCanView } from "../../hooks/usePermissions";
+import { fetchPendingPasswordResets } from "../../services/api";
 
 const dockItems: {
   label: string;
@@ -41,6 +44,12 @@ const dockItems: {
     section: "reports",
     match: (p) => p.startsWith("/reports"),
   },
+  {
+    label: "Employees",
+    to: "/admin/employees",
+    section: null,
+    match: (p) => p.startsWith("/admin"),
+  },
 ];
 
 type WorkspaceDockProps = {
@@ -55,12 +64,33 @@ export function WorkspaceDock({ embedded = false }: WorkspaceDockProps) {
   const canViewSales = useCanView("sales");
   const canViewStock = useCanView("stock");
   const canViewReports = useCanView("reports");
+  const { employeeRole } = useAuth();
+  const [pendingResets, setPendingResets] = useState(0);
+
+  useEffect(() => {
+    if (employeeRole !== "admin") {
+      setPendingResets(0);
+      return;
+    }
+    let cancelled = false;
+    fetchPendingPasswordResets()
+      .then((rows) => {
+        if (!cancelled) setPendingResets(rows.length);
+      })
+      .catch(() => {
+        if (!cancelled) setPendingResets(0);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [employeeRole, location.pathname]);
 
   if (location.pathname === "/") {
     return null;
   }
 
   const visibleItems = dockItems.filter((item) => {
+    if (item.to === "/admin/employees") return employeeRole === "admin";
     if (item.section === null) return true;
     if (item.section === "crm") return canViewCrm;
     if (item.section === "pms") return canViewPms;
@@ -84,6 +114,9 @@ export function WorkspaceDock({ embedded = false }: WorkspaceDockProps) {
             }
           >
             {item.label}
+            {item.to === "/admin/employees" && pendingResets > 0
+              ? ` (${pendingResets})`
+              : ""}
           </NavLink>
   ));
 
